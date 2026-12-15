@@ -9,9 +9,9 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-jiff = { version = "=1.0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-concatenated"] }
+jiff = { version = "=1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-concatenated"] }
 memchr = "=2.8.4"
-regex-automata = "=0.4.18"
+regex-automata = "=0.4.19"
 regex-syntax = "=0.8.12"
 uddin = { path = "crates/uddin" }
 uddin-std = { path = "crates/uddin-std" }
