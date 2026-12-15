@@ -128,6 +128,7 @@ fn a_limit_is_not_caught() {
 fn nothing_survives_from_one_run_to_the_next() {
     let profile = Profile::embedded();
     let mut limits = profile.limits();
+    limits.deadline = None;
     limits.capture_print = true;
     let (set, read) = (
         Script::compile(b"leftover = [1, 2, 3]\nprint(len(leftover))\n", &profile)
@@ -150,6 +151,7 @@ fn nothing_survives_from_one_run_to_the_next() {
 fn a_run_that_grew_the_heap_does_not_pin_it() {
     let profile = Profile::embedded();
     let mut limits = profile.limits();
+    limits.deadline = None;
     limits.keep_heap = 64 << 10;
     let big =
         Script::compile(b"s = \"a\" * 1000000\nl = [0] * 100000\n", &profile).expect("compiles");
@@ -187,6 +189,7 @@ fn request_variables_are_globals() {
     )
     .expect("compiles");
     let mut limits = profile.limits();
+    limits.deadline = None;
     limits.capture_print = true;
     let mut runner = Runner::new();
     let vars = RequestVars {
@@ -296,6 +299,7 @@ fn captured_print_is_cut_at_the_cap() {
     )
     .expect("compiles");
     let mut limits = profile.limits();
+    limits.deadline = None;
     limits.capture_print = true;
     limits.print_cap = 2_500_000;
     let mut runner = Runner::new();
