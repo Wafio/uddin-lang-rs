@@ -9,17 +9,17 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-jiff = { version = "=1.0.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-concatenated"] }
-memchr = "=2.8.3"
-regex-automata = "=0.4.18"
-regex-syntax = "=0.8.11"
+jiff = { version = "=1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-concatenated"] }
+memchr = "=2.8.4"
+regex-automata = "=0.4.19"
+regex-syntax = "=0.8.12"
 uddin = { path = "crates/uddin" }
 uddin-std = { path = "crates/uddin-std" }
 uddin-syntax = { path = "crates/uddin-syntax" }
 uddin-vm = { path = "crates/uddin-vm" }
 uddin-waf = { path = "crates/uddin-waf" }
 # arbitrary_precision: a case line may carry a request context whose numbers, 1e400 for one, no f64 holds.
-serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "raw_value"] }
+serde_json = { version = "=1.0.157", features = ["arbitrary_precision", "raw_value"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
