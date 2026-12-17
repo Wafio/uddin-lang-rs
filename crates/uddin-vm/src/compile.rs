@@ -1126,6 +1126,22 @@ missing
     }
 
     #[test]
+    fn seeds_the_bound_names_that_are_builtins_or_constants_by_name_id() {
+        let program = build("len = 1\nPI = 2\nx = 3\nprint(x)\n").expect("compiles");
+        assert!(program.seed.windows(2).all(|w| w[0].0 < w[1].0));
+        let mut seeded: Vec<_> = program
+            .seed
+            .iter()
+            .map(|&(id, value)| (program.name(id), value))
+            .collect();
+        seeded.sort_by_key(|&(name, _)| name);
+        let [("PI", Value::Float(pi)), ("len", Value::Builtin(0))] = seeded[..] else {
+            panic!("unexpected seed {seeded:?}");
+        };
+        assert_eq!(pi.to_bits(), consts::PI.to_bits());
+    }
+
+    #[test]
     fn names_the_builtins_of_the_profile_this_build_lacks() {
         let err = build("print(later(1))\nlater = 2\nother_later()\n").unwrap_err();
         assert_eq!(err, CompileError::Unported(vec!["later".to_owned()]));
