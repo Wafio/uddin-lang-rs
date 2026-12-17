@@ -268,9 +268,9 @@ struct Read {
 /// The digits of a number before its exponent.
 struct Digits {
     mantissa: u64,
-    /// How many digits went into `mantissa`, and where the decimal point sits after the first digit; both count
-    /// bits for a hex number.
+    /// How many digits went into `mantissa`, in bits for a hex number.
     mantissa_digits: i64,
+    /// How many digits the point sits after the first significant one, in bits for a hex number.
     point: i64,
     truncated: bool,
     underscores: bool,
