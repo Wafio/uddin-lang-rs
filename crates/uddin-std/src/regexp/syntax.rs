@@ -450,6 +450,63 @@ fn merge_char_class(dst: &mut Node, src: &Node) {
     }
 }
 
+/// Leaves a placeholder behind, so a branch can be moved out of a vector that is still being walked.
+fn take_node(node: &mut Node) -> Node {
+    std::mem::replace(node, Node::new(Op::NoMatch))
+}
+
+/// Round 3: runs of single-character branches become one class.
+fn merge_single_characters(mut sub: Vec<Node>) -> Vec<Node> {
+    let mut out: Vec<Node> = Vec::with_capacity(sub.len());
+    let mut start = 0;
+    let n = sub.len();
+    for i in 0..=n {
+        if i < n && is_char_class(&sub[i]) {
+            continue;
+        }
+        if i == start {
+        } else if i == start + 1 {
+            out.push(take_node(&mut sub[start]));
+        } else {
+            let mut max = start;
+            for j in start + 1..i {
+                if sub[max].op < sub[j].op
+                    || (sub[max].op == sub[j].op && sub[max].runes.len() < sub[j].runes.len())
+                {
+                    max = j;
+                }
+            }
+            sub.swap(start, max);
+            for j in start + 1..i {
+                let src = take_node(&mut sub[j]);
+                merge_char_class(&mut sub[start], &src);
+            }
+            clean_alt(&mut sub[start]);
+            out.push(take_node(&mut sub[start]));
+        }
+        if i < n {
+            out.push(take_node(&mut sub[i]));
+        }
+        start = i + 1;
+    }
+    out
+}
+
+/// Round 4: two empty branches in a row are one.
+fn drop_repeated_empties(sub: Vec<Node>) -> Vec<Node> {
+    let mut out: Vec<Node> = Vec::with_capacity(sub.len());
+    let mut prev_empty = false;
+    for s in sub {
+        let empty = s.op == Op::EmptyMatch;
+        if empty && prev_empty {
+            continue;
+        }
+        prev_empty = empty;
+        out.push(s);
+    }
+    out
+}
+
 fn leading_string(n: &Node) -> (&[Rune], u16) {
     let mut n = n;
     if n.op == Op::Concat && !n.subs.is_empty() {
@@ -819,12 +876,17 @@ impl Parser<'_> {
     }
 
     /// Factors common prefixes out of the branches of an alternation: `abc|abd|aef` becomes `a(?:b[cd]|ef)`.
-    fn factor(&mut self, mut sub: Vec<Node>) -> Result<Vec<Node>, SynError> {
+    fn factor(&mut self, sub: Vec<Node>) -> Result<Vec<Node>, SynError> {
         if sub.len() < 2 {
             return Ok(sub);
         }
+        let sub = self.factor_literal_prefixes(sub)?;
+        let sub = self.factor_leading_expressions(sub)?;
+        Ok(drop_repeated_empties(merge_single_characters(sub)))
+    }
 
-        // Round 1: a literal prefix shared by neighbouring branches.
+    /// Round 1: a literal prefix shared by neighbouring branches.
+    fn factor_literal_prefixes(&mut self, mut sub: Vec<Node>) -> Result<Vec<Node>, SynError> {
         let mut out: Vec<Node> = Vec::with_capacity(sub.len());
         let mut common: Vec<Rune> = Vec::new();
         let mut common_flags = 0u16;
@@ -846,32 +908,26 @@ impl Parser<'_> {
             }
             if i == start {
             } else if i == start + 1 {
-                out.push(std::mem::replace(&mut sub[start], Node::new(Op::NoMatch)));
+                out.push(take_node(&mut sub[start]));
             } else {
                 let mut prefix = self.new_node(Op::Literal);
                 prefix.flags = common_flags;
                 prefix.runes.clone_from(&common);
-                let mut group = Vec::with_capacity(i - start);
-                for slot in &mut sub[start..i] {
-                    let cut = remove_leading_string(
-                        std::mem::replace(slot, Node::new(Op::NoMatch)),
-                        common.len(),
-                    );
-                    self.lim.check(&cut, &[], self.whole)?;
-                    group.push(cut);
-                }
-                let suffix = self.collapse(group, Op::Alternate)?;
-                let mut re = self.new_node(Op::Concat);
-                re.subs = vec![prefix, suffix];
-                out.push(re);
+                let shared = common.len();
+                let joined = self.prefix_alternation(prefix, &mut sub[start..i], |branch| {
+                    remove_leading_string(branch, shared)
+                })?;
+                out.push(joined);
             }
             start = i;
             common = istr;
             common_flags = iflags;
         }
-        let mut sub = out;
+        Ok(out)
+    }
 
-        // Round 2: a leading expression shared by neighbouring branches, when it is a single character.
+    /// Round 2: a leading expression shared by neighbouring branches, when it is a single character.
+    fn factor_leading_expressions(&mut self, mut sub: Vec<Node>) -> Result<Vec<Node>, SynError> {
         let mut out: Vec<Node> = Vec::with_capacity(sub.len());
         let mut start = 0;
         let mut first: Option<Node> = None;
@@ -888,73 +944,36 @@ impl Parser<'_> {
             }
             if i == start {
             } else if i == start + 1 {
-                out.push(std::mem::replace(&mut sub[start], Node::new(Op::NoMatch)));
+                out.push(take_node(&mut sub[start]));
             } else {
                 let prefix = first.take().expect("a group has a first expression");
-                let mut group = Vec::with_capacity(i - start);
-                for slot in &mut sub[start..i] {
-                    let cut =
-                        remove_leading_regexp(std::mem::replace(slot, Node::new(Op::NoMatch)));
-                    self.lim.check(&cut, &[], self.whole)?;
-                    group.push(cut);
-                }
-                let suffix = self.collapse(group, Op::Alternate)?;
-                let mut re = self.new_node(Op::Concat);
-                re.subs = vec![prefix, suffix];
-                out.push(re);
+                let joined =
+                    self.prefix_alternation(prefix, &mut sub[start..i], remove_leading_regexp)?;
+                out.push(joined);
             }
             start = i;
             first = ifirst;
         }
-        let mut sub = out;
-
-        // Round 3: runs of single-character branches become one class.
-        let mut out: Vec<Node> = Vec::with_capacity(sub.len());
-        let mut start = 0;
-        let n = sub.len();
-        for i in 0..=n {
-            if i < n && is_char_class(&sub[i]) {
-                continue;
-            }
-            if i == start {
-            } else if i == start + 1 {
-                out.push(std::mem::replace(&mut sub[start], Node::new(Op::NoMatch)));
-            } else {
-                let mut max = start;
-                for j in start + 1..i {
-                    if sub[max].op < sub[j].op
-                        || (sub[max].op == sub[j].op && sub[max].runes.len() < sub[j].runes.len())
-                    {
-                        max = j;
-                    }
-                }
-                sub.swap(start, max);
-                for j in start + 1..i {
-                    let src = std::mem::replace(&mut sub[j], Node::new(Op::NoMatch));
-                    merge_char_class(&mut sub[start], &src);
-                }
-                clean_alt(&mut sub[start]);
-                out.push(std::mem::replace(&mut sub[start], Node::new(Op::NoMatch)));
-            }
-            if i < n {
-                out.push(std::mem::replace(&mut sub[i], Node::new(Op::NoMatch)));
-            }
-            start = i + 1;
-        }
-        let sub = out;
-
-        // Round 4: two empty branches in a row are one.
-        let mut out: Vec<Node> = Vec::with_capacity(sub.len());
-        let mut prev_empty = false;
-        for s in sub {
-            let empty = s.op == Op::EmptyMatch;
-            if empty && prev_empty {
-                continue;
-            }
-            prev_empty = empty;
-            out.push(s);
-        }
         Ok(out)
+    }
+
+    /// `prefix` followed by the alternation of what is left of `branches` once `cut` takes the shared prefix off each.
+    fn prefix_alternation(
+        &mut self,
+        prefix: Node,
+        branches: &mut [Node],
+        cut: impl Fn(Node) -> Node,
+    ) -> Result<Node, SynError> {
+        let mut group = Vec::with_capacity(branches.len());
+        for slot in branches {
+            let rest = cut(take_node(slot));
+            self.lim.check(&rest, &[], self.whole)?;
+            group.push(rest);
+        }
+        let suffix = self.collapse(group, Op::Alternate)?;
+        let mut re = self.new_node(Op::Concat);
+        re.subs = vec![prefix, suffix];
+        Ok(re)
     }
 
     fn parse_vertical_bar(&mut self) -> Result<(), SynError> {
