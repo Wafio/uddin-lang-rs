@@ -1739,6 +1739,58 @@ mod tests {
         );
     }
 
+    /// FNV-1a of the trees (or refusals) the parser gives for many alternations: any change in how branches are
+    /// factored changes it.
+    fn fingerprint_of_alternations() -> u64 {
+        const BRANCHES: [&str; 24] = [
+            "a", "ab", "abc", "abd", "a.", "a[b]", "b", "[ab]", "(?i)a", "A", "a*", "a+", "a*b",
+            "", "x{2}", "x{2}y", "x{2}z", "\\d", "\\d+", "\\dz", "(a)", "(?:ab)c", "^a", "^b",
+        ];
+        let mut patterns: Vec<String> = Vec::new();
+        for a in BRANCHES {
+            for b in BRANCHES {
+                patterns.push(format!("{a}|{b}"));
+            }
+        }
+        for a in &BRANCHES[..12] {
+            for b in &BRANCHES[..12] {
+                for c in &BRANCHES[..12] {
+                    patterns.push(format!("{a}|{b}|{c}"));
+                }
+            }
+        }
+        for p in [
+            "a|ab|abc|abd|b|c|d|||x|x",
+            "(a|ab|abc)",
+            "(?:x(?:a|b)|x(?:c|d))",
+            "abc|abd|aef|a|b",
+            "|a|",
+            "||",
+            "a|b|c|d|e|f|g|h|i|j",
+            "[a-c]|[b-d]|e",
+            "(?i)abc|ABD|abe",
+            "x*|x*y|x*z",
+            "ab|ab|ab",
+        ] {
+            patterns.push(p.to_owned());
+        }
+        patterns
+            .iter()
+            .map(|p| match parse(p.as_bytes()) {
+                Ok(parsed) => format!("{:?} {:?}", parsed.root, parsed.names),
+                Err(e) => e.to_string(),
+            })
+            .flat_map(String::into_bytes)
+            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            })
+    }
+
+    #[test]
+    fn factors_the_branches_of_an_alternation_as_it_always_has() {
+        assert_eq!(fingerprint_of_alternations(), 9_685_001_558_156_599_495);
+    }
+
     #[test]
     fn decodes_as_the_host_language_does() {
         assert_eq!(decode(b"\xE2\x82\xAC"), (0x20AC, 3));
