@@ -946,3 +946,129 @@ pub fn compile(
         halt,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin::Rt;
+    use crate::error::Exc;
+
+    fn nothing(_: &mut Rt<'_>, _: &[Value]) -> Result<Value, Exc> {
+        Ok(Value::Null)
+    }
+
+    const BUILTINS: &[BuiltinDef] = &[
+        BuiltinDef::new("len", nothing, 1),
+        BuiltinDef::new("print", nothing, -1),
+    ];
+
+    fn build(src: &str) -> Result<Program, CompileError> {
+        let ast = uddin_syntax::parse_source(src.as_bytes()).expect("the source parses");
+        compile(&ast, BUILTINS, &|name| name == "later", &["ctx"])
+    }
+
+    /// FNV-1a of everything a program holds, so a change in what the compiler emits shows up as a new number.
+    fn fingerprint(p: &Program) -> u64 {
+        let text = format!(
+            "{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}",
+            p.code,
+            p.pos,
+            p.consts,
+            p.bytes.len(),
+            p.names,
+            p.protos,
+            p.seed,
+            p.host_names,
+            p.main_name,
+            p.halt
+        );
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    const EVERY_CONSTRUCT: &str = r#"import "lib.din"
+x = 1
+y = 2.5
+s = "ab" + 'c' + `raw` + "" + "ab"
+b = (true and not false) or (null xor 3)
+x += 2
+x -= 1
+x *= 3
+x /= 2
+x %= 5
+l = [1, 2, [x, y]]
+m = {"a": 1, b: l, "a": 2}
+l[0] = 5
+l[1] += m.a
+m["a"] -= 1
+t = x > 1 ? "big" : "small"
+u = -x ** 2
+v = x in l
+w = (x == 1) != (y <= 2) and (x < y) or (x >= y) or (x > y) or (x != y)
+z = PI + E + TAU + PHI + LN2 + LN10 + SQRT2 + SQRT3
+n = len(l) + ctx["k"] - x / y * x % 3
+fun f(a, rest...):
+  while (a < 3):
+    a += 1
+    if (a == 2) then:
+      continue
+    elif (a == 3) then:
+      print("three")
+    else:
+      break
+    end
+  end
+  for (i in rest):
+    print(i)
+  end
+  try:
+    return a
+  catch (e):
+    print(e)
+  end
+  return f(a - 1, rest...)
+end
+g = fun (p, q...): return p end
+g(f(1, 2, 3), missing)
+missing
+"#;
+
+    #[test]
+    fn emits_the_same_program_for_every_construct() {
+        let program = build(EVERY_CONSTRUCT).expect("compiles");
+        assert_eq!(fingerprint(&program), 6_460_566_129_052_634_581);
+    }
+
+    #[test]
+    fn names_the_builtins_of_the_profile_this_build_lacks() {
+        let err = build("print(later(1))\nlater = 2\nother_later()\n").unwrap_err();
+        assert_eq!(err, CompileError::Unported(vec!["later".to_owned()]));
+    }
+
+    #[test]
+    fn refuses_a_jump_outside_a_loop_of_its_own_function() {
+        let flow = |src: &str| match build(src) {
+            Err(CompileError::Flow { position, keyword }) => {
+                (position.line, position.column, keyword)
+            }
+            other => panic!("expected a flow error, got {other:?}"),
+        };
+        assert_eq!(
+            flow("while (true):\n  fun g():\n    break\n  end\nend\n"),
+            (3, 5, "break")
+        );
+        assert_eq!(
+            flow("if (true) then:\n  continue\nend\nbreak\n"),
+            (2, 3, "continue")
+        );
+        assert_eq!(
+            flow("x = fun (a):\n  for (i in a):\n    break\n  end\n  continue\nend\n"),
+            (5, 3, "continue")
+        );
+        assert!(
+            build("for (i in [1]):\n  try:\n    break\n  catch (e):\n    continue\n  end\nend\n")
+                .is_ok()
+        );
+    }
+}
