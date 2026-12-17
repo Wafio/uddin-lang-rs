@@ -468,3 +468,31 @@ pub fn program(rng: &mut Rng) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FNV-1a of the programs of the first cases of a seed: any change in how a program is drawn changes it.
+    fn fingerprint(seed: u64, count: u64) -> u64 {
+        (0..count)
+            .flat_map(|index| program(&mut Rng::for_case(seed, index)).into_bytes())
+            .fold(0xcbf2_9ce4_8422_2325, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            })
+    }
+
+    #[test]
+    fn draws_the_same_programs_for_a_seed() {
+        assert_eq!(fingerprint(1, 3000), 10_207_324_445_304_771_670);
+        assert_eq!(fingerprint(7, 3000), 9_913_132_079_357_498_876);
+    }
+
+    #[test]
+    fn a_program_depends_on_its_seed_and_index_only() {
+        let text = |seed, index| program(&mut Rng::for_case(seed, index));
+        assert_eq!(text(3, 40), text(3, 40));
+        assert_ne!(text(3, 40), text(3, 41));
+        assert_ne!(text(3, 40), text(4, 40));
+    }
+}
