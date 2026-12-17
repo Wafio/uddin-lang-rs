@@ -224,24 +224,167 @@ fn flag_set(args: &Args, name: &str) -> bool {
     args.get(name).is_some() || std::env::args().any(|a| a == name)
 }
 
+fn bad_data(what: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+fn create(path: Option<&str>) -> io::Result<Option<BufWriter<File>>> {
+    path.map(|p| File::create(p).map(BufWriter::new))
+        .transpose()
+}
+
+/// How a case ended in the reference, for the count of results.
+fn shape_of(go: &Value) -> String {
+    match (field(go, "outcome").as_str(), field(go, "limit").as_str()) {
+        (Some("limit"), Some(l)) => format!("limit:{l}"),
+        (Some("error"), _) => {
+            format!("error:{}", field(go, "error_class").as_str().unwrap_or(""))
+        }
+        (Some(o), _) => o.to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// What the flags of a comparison ask for, besides the files.
+struct Settings {
+    show: u64,
+    auto: bool,
+    shapes: bool,
+    intended: HashMap<String, Value>,
+    rows: Option<HashSet<String>>,
+}
+
+/// Where the cases that differ are written: both results, and the case in the input format.
+struct Sinks {
+    out: Option<BufWriter<File>>,
+    retry: Option<BufWriter<File>>,
+}
+
+/// A case whose results differ: its id, the two result lines as they were read, and the case itself when the run
+/// has the cases.
+struct Difference<'a> {
+    id: &'a Value,
+    go: &'a str,
+    rust: &'a str,
+    case: Option<&'a Value>,
+}
+
+/// What the cases came to so far.
+#[derive(Default)]
+struct Tally {
+    total: u64,
+    unported: u64,
+    equal: u64,
+    bad: u64,
+    intended_cases: u64,
+    seen: HashSet<String>,
+    intends: BTreeMap<String, u64>,
+    knowns: BTreeMap<&'static str, u64>,
+    kinds: BTreeMap<String, u64>,
+    shapes: BTreeMap<String, u64>,
+}
+
+impl Tally {
+    fn verdict(&mut self, settings: &Settings, go: &Value, rust: &Value) -> Verdict {
+        let id = go["id"].as_str().unwrap_or_default();
+        match settings.intended.get(id) {
+            Some(want) => {
+                self.seen.insert(id.to_owned());
+                judge_intended(go, want, rust, settings.rows.as_ref(), &mut self.intends)
+            }
+            None if settings.auto => match auto_known(go, rust) {
+                Some(why) if !matches!(judge(go, rust), Verdict::Equal) => Verdict::Known(why),
+                _ => judge(go, rust),
+            },
+            None => judge(go, rust),
+        }
+    }
+
+    /// Counts a case that differs, shows it while `settings.show` allows, and writes it to the sinks.
+    fn differs(
+        &mut self,
+        what: String,
+        settings: &Settings,
+        sinks: &mut Sinks,
+        difference: &Difference<'_>,
+    ) -> io::Result<()> {
+        let Difference { id, go, rust, case } = *difference;
+        self.bad += 1;
+        *self.kinds.entry(what.clone()).or_default() += 1;
+        if self.bad <= settings.show {
+            println!("case {id} differs in {what}");
+            if let Some(c) = case {
+                println!("  source:   {}", preview(c));
+            }
+            println!("  go:   {go:.400}");
+            println!("  rust: {rust:.400}");
+        }
+        if let Some(w) = sinks.out.as_mut() {
+            writeln!(w, "{go}\n{rust}")?;
+        }
+        if let (Some(w), Some(c)) = (sinks.retry.as_mut(), case) {
+            writeln!(w, "{c}")?;
+        }
+        Ok(())
+    }
+
+    /// An expectation for a case the run did not have is a difference too.
+    fn unmatched_intended(&mut self, settings: &Settings) {
+        for id in settings
+            .intended
+            .keys()
+            .filter(|id| !self.seen.contains(*id))
+        {
+            self.bad += 1;
+            *self
+                .kinds
+                .entry("intended entry for a case that did not run".into())
+                .or_default() += 1;
+            if self.bad <= settings.show {
+                println!("intended entry {id} matches no case of this run");
+            }
+        }
+    }
+
+    fn print_summary(&self, settings: &Settings) {
+        let known_total: u64 = self.knowns.values().sum();
+        println!(
+            "{} cases: {} not yet ported, {} equal, {} intended differences, {known_total} known differences, {} differ",
+            self.total, self.unported, self.equal, self.intended_cases, self.bad
+        );
+        for (defect, n) in &self.intends {
+            println!("  intended: {n} x {defect}");
+        }
+        if settings.shapes {
+            let line: Vec<String> = self
+                .shapes
+                .iter()
+                .map(|(k, n)| format!("{k}={n}"))
+                .collect();
+            println!("  results: {}", line.join(" "));
+        }
+        for (why, n) in &self.knowns {
+            println!("  known: {n} x {why}");
+        }
+        for (what, n) in &self.kinds {
+            println!("  differs: {n} x {what}");
+        }
+    }
+}
+
 pub fn compare_run(args: &Args) -> io::Result<bool> {
-    let bad_data = |what: String| io::Error::new(io::ErrorKind::InvalidData, what);
     let (mut go, mut rust) = (lines(&args.path("--go")?)?, lines(&args.path("--rust")?)?);
     let mut cases = match args.get("--cases") {
         Some(p) => Some(lines(Path::new(p))?),
         None => None,
     };
-    let mut out = match args.get("--out") {
-        Some(p) => Some(BufWriter::new(File::create(p)?)),
-        None => None,
-    };
+    let out = create(args.get("--out"))?;
     // The cases that differ, in the input format, for a second look with more runs of Go.
-    let mut retry = match args.get("--retry") {
-        Some(p) => Some(BufWriter::new(File::create(p)?)),
-        None => None,
-    };
+    let retry = create(args.get("--retry"))?;
+    let mut sinks = Sinks { out, retry };
     let show = args.number("--show", 20)?;
     let auto = flag_set(args, "--auto-known");
+    let shapes = flag_set(args, "--shapes");
     let intended = match args.get("--intended") {
         Some(p) => read_intended(Path::new(p))?,
         None => HashMap::new(),
@@ -250,13 +393,14 @@ pub fn compare_run(args: &Args) -> io::Result<bool> {
         Some(p) => Some(readme_rows(Path::new(p))?),
         None => None,
     };
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut intends: BTreeMap<String, u64> = BTreeMap::new();
-    let (mut total, mut unported, mut equal, mut bad, mut intended_cases) =
-        (0u64, 0u64, 0u64, 0u64, 0u64);
-    let mut knowns: BTreeMap<&'static str, u64> = BTreeMap::new();
-    let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let mut shapes: BTreeMap<String, u64> = BTreeMap::new();
+    let settings = Settings {
+        show,
+        auto,
+        shapes,
+        intended,
+        rows,
+    };
+    let mut tally = Tally::default();
     loop {
         match (go.next(), rust.next()) {
             (None, None) => break,
@@ -268,95 +412,41 @@ pub fn compare_run(args: &Args) -> io::Result<bool> {
                 };
                 let (gv, rv): (Value, Value) = (
                     serde_json::from_str(&g)
-                        .map_err(|e| bad_data(format!("go line {}: {e}", total + 1)))?,
+                        .map_err(|e| bad_data(format!("go line {}: {e}", tally.total + 1)))?,
                     serde_json::from_str(&r)
-                        .map_err(|e| bad_data(format!("rust line {}: {e}", total + 1)))?,
+                        .map_err(|e| bad_data(format!("rust line {}: {e}", tally.total + 1)))?,
                 );
-                total += 1;
+                tally.total += 1;
                 if gv["id"] != rv["id"] {
                     return Err(bad_data(format!(
-                        "line {total}: ids {} and {} differ",
-                        gv["id"], rv["id"]
+                        "line {}: ids {} and {} differ",
+                        tally.total, gv["id"], rv["id"]
                     )));
                 }
                 if rv["outcome"] == "unported" {
-                    unported += 1;
+                    tally.unported += 1;
                     continue;
                 }
-                let shape = match (field(&gv, "outcome").as_str(), field(&gv, "limit").as_str()) {
-                    (Some("limit"), Some(l)) => format!("limit:{l}"),
-                    (Some("error"), _) => {
-                        format!("error:{}", field(&gv, "error_class").as_str().unwrap_or(""))
-                    }
-                    (Some(o), _) => o.to_owned(),
-                    _ => String::new(),
-                };
-                *shapes.entry(shape).or_default() += 1;
-                let verdict = match intended.get(gv["id"].as_str().unwrap_or_default()) {
-                    Some(want) => {
-                        seen.insert(gv["id"].as_str().unwrap_or_default().to_owned());
-                        judge_intended(&gv, want, &rv, rows.as_ref(), &mut intends)
-                    }
-                    None if auto => match auto_known(&gv, &rv) {
-                        Some(why) if !matches!(judge(&gv, &rv), Verdict::Equal) => {
-                            Verdict::Known(why)
-                        }
-                        _ => judge(&gv, &rv),
-                    },
-                    None => judge(&gv, &rv),
-                };
-                match verdict {
-                    Verdict::Equal => equal += 1,
-                    Verdict::Intended => intended_cases += 1,
-                    Verdict::Known(why) => *knowns.entry(why).or_default() += 1,
+                *tally.shapes.entry(shape_of(&gv)).or_default() += 1;
+                match tally.verdict(&settings, &gv, &rv) {
+                    Verdict::Equal => tally.equal += 1,
+                    Verdict::Intended => tally.intended_cases += 1,
+                    Verdict::Known(why) => *tally.knowns.entry(why).or_default() += 1,
                     Verdict::Differs(what) => {
-                        bad += 1;
-                        *kinds.entry(what.clone()).or_default() += 1;
-                        if bad <= show {
-                            println!("case {} differs in {what}", gv["id"]);
-                            if let Some(c) = &case {
-                                println!("  source:   {}", preview(c));
-                            }
-                            println!("  go:   {:.400}", g);
-                            println!("  rust: {:.400}", r);
-                        }
-                        if let Some(w) = out.as_mut() {
-                            writeln!(w, "{g}\n{r}")?;
-                        }
-                        if let (Some(w), Some(c)) = (retry.as_mut(), &case) {
-                            writeln!(w, "{c}")?;
-                        }
+                        let difference = Difference {
+                            id: &gv["id"],
+                            go: &g,
+                            rust: &r,
+                            case: case.as_ref(),
+                        };
+                        tally.differs(what, &settings, &mut sinks, &difference)?;
                     }
                 }
             }
             _ => return Err(bad_data("the result files have different lengths".into())),
         }
     }
-    for id in intended.keys().filter(|id| !seen.contains(*id)) {
-        bad += 1;
-        *kinds
-            .entry("intended entry for a case that did not run".into())
-            .or_default() += 1;
-        if bad <= show {
-            println!("intended entry {id} matches no case of this run");
-        }
-    }
-    let known_total: u64 = knowns.values().sum();
-    println!(
-        "{total} cases: {unported} not yet ported, {equal} equal, {intended_cases} intended differences, {known_total} known differences, {bad} differ"
-    );
-    for (defect, n) in &intends {
-        println!("  intended: {n} x {defect}");
-    }
-    if flag_set(args, "--shapes") {
-        let line: Vec<String> = shapes.iter().map(|(k, n)| format!("{k}={n}")).collect();
-        println!("  results: {}", line.join(" "));
-    }
-    for (why, n) in &knowns {
-        println!("  known: {n} x {why}");
-    }
-    for (what, n) in &kinds {
-        println!("  differs: {n} x {what}");
-    }
-    Ok(bad == 0)
+    tally.unmatched_intended(&settings);
+    tally.print_summary(&settings);
+    Ok(tally.bad == 0)
 }

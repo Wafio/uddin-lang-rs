@@ -142,6 +142,87 @@ impl Reader<'_> {
             }
         }
     }
+
+    /// A member's name and the `:` after it.
+    fn member_name(&mut self) -> Option<Vec<u8>> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        let name = self.string()?;
+        self.skip_space();
+        if self.peek() != Some(b':') {
+            return None;
+        }
+        self.at += 1;
+        Some(name)
+    }
+
+    /// An array that starts at the cursor.
+    fn open_array(&mut self, open: &mut Vec<Open>) -> Option<Opened> {
+        self.at += 1;
+        if open.len() >= MAX_DEPTH {
+            return None;
+        }
+        self.skip_space();
+        if self.peek() == Some(b']') {
+            self.at += 1;
+            return Some(Opened::Empty(Json::Array(Vec::new())));
+        }
+        open.push(Open::Array(Vec::new()));
+        Some(Opened::Open)
+    }
+
+    /// An object that starts at the cursor, with the name of its first member read.
+    fn open_object(&mut self, open: &mut Vec<Open>) -> Option<Opened> {
+        self.at += 1;
+        if open.len() >= MAX_DEPTH {
+            return None;
+        }
+        self.skip_space();
+        if self.peek() == Some(b'}') {
+            self.at += 1;
+            return Some(Opened::Empty(Json::Object(Vec::new())));
+        }
+        open.push(Open::Object(Vec::new(), None, HashMap::new()));
+        let name = self.member_name()?;
+        set_key(open, name);
+        Some(Opened::Open)
+    }
+
+    /// Puts `value` where it belongs, then closes every container the text closes, up to the next member or
+    /// element, or the end of the document.
+    fn after_value(&mut self, open: &mut Vec<Open>, value: Json) -> Option<Next> {
+        let mut done = add(open, value);
+        loop {
+            if let Some(v) = done {
+                self.skip_space();
+                return (self.at == self.text.len()).then_some(Next::Done(v));
+            }
+            self.skip_space();
+            match (self.peek()?, open.last()?) {
+                (b',', Open::Array(_)) => {
+                    self.at += 1;
+                    return Some(Next::More);
+                }
+                (b',', Open::Object(..)) => {
+                    self.at += 1;
+                    self.skip_space();
+                    let name = self.member_name()?;
+                    set_key(open, name);
+                    return Some(Next::More);
+                }
+                (b']', Open::Array(_)) | (b'}', Open::Object(..)) => {
+                    self.at += 1;
+                    let closed = match open.pop()? {
+                        Open::Array(items) => Json::Array(items),
+                        Open::Object(entries, ..) => Json::Object(entries),
+                    };
+                    done = add(open, closed);
+                }
+                _ => return None,
+            }
+        }
+    }
 }
 
 fn add(open: &mut [Open], value: Json) -> Option<Json> {
@@ -165,54 +246,41 @@ fn add(open: &mut [Open], value: Json) -> Option<Json> {
     }
 }
 
+/// What a container that opens leaves: the whole value when it is empty, or a container that is now open.
+enum Opened {
+    Empty(Json),
+    Open,
+}
+
+/// What follows a value: the document when it ends there, or the next member or element.
+enum Next {
+    More,
+    Done(Json),
+}
+
+/// Sets the name whose value is read next in the object that is open.
+fn set_key(open: &mut [Open], name: Vec<u8>) {
+    if let Some(Open::Object(_, key, _)) = open.last_mut() {
+        *key = Some(name);
+    }
+}
+
 /// The value `text` holds, or `None` when it is not one JSON document.
 pub fn parse_json(text: &[u8]) -> Option<Json> {
     let mut r = Reader { text, at: 0 };
     let mut open: Vec<Open> = Vec::new();
     loop {
         r.skip_space();
-        // A value starts here, or the container on top ends.
+        // A value starts here, or a container opens.
         let value = match r.peek()? {
-            b'[' => {
-                r.at += 1;
-                if open.len() >= MAX_DEPTH {
-                    return None;
-                }
-                r.skip_space();
-                if r.peek() == Some(b']') {
-                    r.at += 1;
-                    Json::Array(Vec::new())
-                } else {
-                    open.push(Open::Array(Vec::new()));
-                    continue;
-                }
-            }
-            b'{' => {
-                r.at += 1;
-                if open.len() >= MAX_DEPTH {
-                    return None;
-                }
-                r.skip_space();
-                if r.peek() == Some(b'}') {
-                    r.at += 1;
-                    Json::Object(Vec::new())
-                } else {
-                    open.push(Open::Object(Vec::new(), None, HashMap::new()));
-                    if r.peek() != Some(b'"') {
-                        return None;
-                    }
-                    let name = r.string()?;
-                    r.skip_space();
-                    if r.peek() != Some(b':') {
-                        return None;
-                    }
-                    r.at += 1;
-                    if let Some(Open::Object(_, key, _)) = open.last_mut() {
-                        *key = Some(name);
-                    }
-                    continue;
-                }
-            }
+            b'[' => match r.open_array(&mut open)? {
+                Opened::Empty(value) => value,
+                Opened::Open => continue,
+            },
+            b'{' => match r.open_object(&mut open)? {
+                Opened::Empty(value) => value,
+                Opened::Open => continue,
+            },
             b'"' => Json::String(r.string()?),
             b't' => {
                 r.word(b"true")?;
@@ -228,46 +296,8 @@ pub fn parse_json(text: &[u8]) -> Option<Json> {
             }
             _ => r.number()?,
         };
-        // Put the value where it belongs, then close every container the text closes.
-        let mut done = add(&mut open, value);
-        loop {
-            if let Some(v) = done {
-                r.skip_space();
-                return (r.at == r.text.len()).then_some(v);
-            }
-            r.skip_space();
-            match (r.peek()?, open.last()?) {
-                (b',', Open::Array(_)) => {
-                    r.at += 1;
-                    break;
-                }
-                (b',', Open::Object(..)) => {
-                    r.at += 1;
-                    r.skip_space();
-                    if r.peek() != Some(b'"') {
-                        return None;
-                    }
-                    let name = r.string()?;
-                    r.skip_space();
-                    if r.peek() != Some(b':') {
-                        return None;
-                    }
-                    r.at += 1;
-                    if let Some(Open::Object(_, key, _)) = open.last_mut() {
-                        *key = Some(name);
-                    }
-                    break;
-                }
-                (b']', Open::Array(_)) | (b'}', Open::Object(..)) => {
-                    r.at += 1;
-                    let closed = match open.pop()? {
-                        Open::Array(items) => Json::Array(items),
-                        Open::Object(entries, ..) => Json::Object(entries),
-                    };
-                    done = add(&mut open, closed);
-                }
-                _ => return None,
-            }
+        if let Next::Done(document) = r.after_value(&mut open, value)? {
+            return Some(document);
         }
     }
 }
@@ -345,9 +375,190 @@ mod tests {
     }
 
     #[test]
+    fn objects_and_mixed_containers_nest_to_the_same_depth() {
+        let objects = |n: usize| format!("{}1{}", "{\"a\":".repeat(n), "}".repeat(n));
+        assert!(parse_json(objects(10_000).as_bytes()).is_some());
+        assert_eq!(parse_json(objects(10_001).as_bytes()), None);
+        let mixed = |n: usize| format!("{}1{}", "[{\"a\":".repeat(n / 2), "}]".repeat(n / 2));
+        assert!(parse_json(mixed(10_000).as_bytes()).is_some());
+        assert_eq!(parse_json(mixed(10_002).as_bytes()), None);
+    }
+
+    #[test]
     fn nesting_has_a_depth_and_frees_without_recursion() {
         let deep = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
         assert!(parse_json(deep(10_000).as_bytes()).is_some());
         assert_eq!(parse_json(deep(10_001).as_bytes()), None);
+    }
+
+    #[test]
+    fn reads_nested_documents_and_refuses_misplaced_punctuation() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"[]", "Some(Array([]))"),
+            (b"{}", "Some(Object([]))"),
+            (b" [ ] ", "Some(Array([]))"),
+            (b" { } ", "Some(Object([]))"),
+            (b"[[],{}]", "Some(Array([Array([]), Object([])]))"),
+            (
+                b"{\"a\":[],\"b\":{}}",
+                "Some(Object([([97], Array([])), ([98], Object([]))]))",
+            ),
+            (
+                b"[[[1]],[2,[3]]]",
+                "Some(Array([Array([Array([Number(\"1\")])]), Array([Number(\"2\"), Array([Number(\"3\")])])]))",
+            ),
+            (
+                b"{\"a\":{\"b\":{\"c\":1}},\"d\":[{\"e\":null},true,false]}",
+                "Some(Object([([97], Object([([98], Object([([99], Number(\"1\"))]))])), ([100], Array([Object([([101], Null)]), Bool(true), Bool(false)]))]))",
+            ),
+            (
+                b"{\"a\":1,\"a\":2,\"b\":3,\"a\":4}",
+                "Some(Object([([97], Number(\"4\")), ([98], Number(\"3\"))]))",
+            ),
+            (
+                b"{\"a\":{\"x\":1,\"x\":2},\"a\":{\"y\":3}}",
+                "Some(Object([([97], Object([([121], Number(\"3\"))]))]))",
+            ),
+            (
+                b"[{\"k\":1,\"k\":2},{\"k\":3}]",
+                "Some(Array([Object([([107], Number(\"2\"))]), Object([([107], Number(\"3\"))])]))",
+            ),
+            (
+                b"\t\r\n[\t1 ,\r\n2\n]\t",
+                "Some(Array([Number(\"1\"), Number(\"2\")]))",
+            ),
+            (
+                b"{ \"a\" : 1 , \"b\" : [ 2 ] }",
+                "Some(Object([([97], Number(\"1\")), ([98], Array([Number(\"2\")]))]))",
+            ),
+            (b"\"x\"", "Some(String([120]))"),
+            (b"1", "Some(Number(\"1\"))"),
+            (b"-1.5e-3", "Some(Number(\"-1.5e-3\"))"),
+            (b"true", "Some(Bool(true))"),
+            (b"false", "Some(Bool(false))"),
+            (b"null", "Some(Null)"),
+            (b" null ", "Some(Null)"),
+            (b"nulll", "None"),
+            (b"tru", "None"),
+            (b"truex", "None"),
+            (b"[1 2]", "None"),
+            (b"[1,,2]", "None"),
+            (b"[,1]", "None"),
+            (b"[1,]", "None"),
+            (b"[", "None"),
+            (b"]", "None"),
+            (b"[]]", "None"),
+            (b"[[]", "None"),
+            (b"{", "None"),
+            (b"}", "None"),
+            (b"{}}", "None"),
+            (b"{{}}", "None"),
+            (b"[}", "None"),
+            (b"{]", "None"),
+            (b"{\"a\"}", "None"),
+            (b"{\"a\":}", "None"),
+            (b"{\"a\" 1}", "None"),
+            (b"{\"a\":1 \"b\":2}", "None"),
+            (b"{\"a\":1,}", "None"),
+            (b"{,\"a\":1}", "None"),
+            (b"{\"a\":1,,\"b\":2}", "None"),
+            (b"{1:2}", "None"),
+            (b"{\'a\':1}", "None"),
+            (b"{a:1}", "None"),
+            (b"{\"a\":1}x", "None"),
+            (b"{\"a\":1} {}", "None"),
+            (b"[1] [2]", "None"),
+            (b"[\"a\" \"b\"]", "None"),
+            (b"[\"a\":1]", "None"),
+            (b"{\"a\":[1,2}", "None"),
+            (b"[{\"a\":1]", "None"),
+            (b"{\"a\":[}", "None"),
+            (b"[\"\\ud800\"]", "Some(Array([String([239, 191, 189])]))"),
+            (
+                b"[\"\\ud800x\"]",
+                "Some(Array([String([239, 191, 189, 120])]))",
+            ),
+            (
+                b"[\"\\ud800\\u0041\"]",
+                "Some(Array([String([239, 191, 189, 65])]))",
+            ),
+            (b"[\"\\udc00\"]", "Some(Array([String([239, 191, 189])]))"),
+            (
+                b"[\"\\ud83d\\ude00\"]",
+                "Some(Array([String([240, 159, 152, 128])]))",
+            ),
+            (
+                b"[\"\\u00e9\\u0000\"]",
+                "Some(Array([String([195, 169, 0])]))",
+            ),
+            (b"[\"\\u12\"]", "None"),
+            (b"[\"\\u12g4\"]", "None"),
+            (
+                b"[\"\\/\\b\\f\\n\\r\\t\\\\\\\"\"]",
+                "Some(Array([String([47, 8, 12, 10, 13, 9, 92, 34])]))",
+            ),
+            (b"[\"\\a\"]", "None"),
+            (
+                b"[\"a\xffb\"]",
+                "Some(Array([String([97, 239, 191, 189, 98])]))",
+            ),
+            (
+                b"[\"\xe2\x82\"]",
+                "Some(Array([String([239, 191, 189, 239, 191, 189])]))",
+            ),
+            (
+                b"[\"\xe2\x82\xac\"]",
+                "Some(Array([String([226, 130, 172])]))",
+            ),
+            (b"[\"\x01\"]", "None"),
+            (b"[\"tab\there\"]", "None"),
+            (b"[\"\x7f\"]", "Some(Array([String([127])]))"),
+            (
+                b"{\"\xff\":1}",
+                "Some(Object([([239, 191, 189], Number(\"1\"))]))",
+            ),
+            (
+                b"{\"a\\u0062\":1,\"ab\":2}",
+                "Some(Object([([97, 98], Number(\"2\"))]))",
+            ),
+            (b"[01]", "None"),
+            (b"[-01]", "None"),
+            (b"[-]", "None"),
+            (b"[1.]", "None"),
+            (b"[.5]", "None"),
+            (b"[1e]", "None"),
+            (b"[1e+]", "None"),
+            (b"[1E5]", "Some(Array([Number(\"1E5\")]))"),
+            (b"[-0]", "Some(Array([Number(\"-0\")]))"),
+            (b"[0.0e0]", "Some(Array([Number(\"0.0e0\")]))"),
+            (b"[+1]", "None"),
+            (b"[0x1]", "None"),
+            (b"[1_0]", "None"),
+            (b"[NaN]", "None"),
+            (b"[Infinity]", "None"),
+            (b"[1.5.5]", "None"),
+            (b"[1ee5]", "None"),
+            (b"[\"unterminated", "None"),
+            (b"{\"unterminated", "None"),
+            (b"[\"a\\", "None"),
+            (b"", "None"),
+            (b" ", "None"),
+            (b"\x00", "None"),
+            (b"[\x00]", "None"),
+            (b"\xef\xbb\xbf[]", "None"),
+            (b"[\"a\"] ", "Some(Array([String([97])]))"),
+            (
+                b"[1,2,3,4,5,6,7,8,9,10]",
+                "Some(Array([Number(\"1\"), Number(\"2\"), Number(\"3\"), Number(\"4\"), Number(\"5\"), Number(\"6\"), Number(\"7\"), Number(\"8\"), Number(\"9\"), Number(\"10\")]))",
+            ),
+        ];
+        for &(text, want) in cases {
+            assert_eq!(
+                format!("{:?}", parse_json(text)),
+                want,
+                "{}",
+                text.escape_ascii()
+            );
+        }
     }
 }
