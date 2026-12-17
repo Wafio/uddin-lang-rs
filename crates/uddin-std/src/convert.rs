@@ -265,25 +265,23 @@ struct Read {
     len: usize,
 }
 
-/// The longest prefix of `s` that is a float, with what a hex float needs to be built; `None` when it is
-/// malformed.
-fn read_float(s: &[u8]) -> Option<Read> {
+/// The digits of a number before its exponent.
+struct Digits {
+    mantissa: u64,
+    /// How many digits went into `mantissa`, and where the decimal point sits after the first digit; both count
+    /// bits for a hex number.
+    mantissa_digits: i64,
+    point: i64,
+    truncated: bool,
+    underscores: bool,
+    end: usize,
+}
+
+/// The digits from `start`, with at most one point and underscores among them; `None` when there is no digit.
+fn read_digits(s: &[u8], start: usize, hex: bool) -> Option<Digits> {
+    let (base, max_digits) = if hex { (16u64, 16) } else { (10u64, 19) };
+    let mut i = start;
     let mut underscores = false;
-    let mut i = 0;
-    let mut negative = false;
-    match s.first()? {
-        b'+' => i += 1,
-        b'-' => {
-            i += 1;
-            negative = true;
-        }
-        _ => {}
-    }
-    let (mut base, mut max_digits, mut exp_char, mut hex) = (10u64, 19, b'e', false);
-    if i + 2 < s.len() && s[i] == b'0' && lower(s[i + 1]) == b'x' {
-        (base, max_digits, exp_char, hex) = (16, 16, b'p', true);
-        i += 2;
-    }
     let (mut saw_dot, mut saw_digits, mut truncated) = (false, false, false);
     let (mut digits, mut mantissa_digits, mut dp): (i64, i64, i64) = (0, 0, 0);
     let mut mantissa: u64 = 0;
@@ -310,7 +308,7 @@ fn read_float(s: &[u8]) -> Option<Read> {
                     truncated = true;
                 }
             }
-        } else if base == 16 && (b'a'..=b'f').contains(&lower(c)) {
+        } else if hex && (b'a'..=b'f').contains(&lower(c)) {
             saw_digits = true;
             digits += 1;
             if mantissa_digits < max_digits {
@@ -330,52 +328,81 @@ fn read_float(s: &[u8]) -> Option<Read> {
     if !saw_dot {
         dp = digits;
     }
-    if base == 16 {
+    if hex {
         dp *= 4;
         mantissa_digits *= 4;
     }
-    if i < s.len() && lower(s[i]) == exp_char {
-        i += 1;
-        let mut esign = 1;
-        match s.get(i)? {
-            b'+' => i += 1,
-            b'-' => {
-                i += 1;
-                esign = -1;
-            }
-            _ => {}
-        }
-        if !s.get(i)?.is_ascii_digit() {
-            return None;
-        }
-        let mut e: i64 = 0;
-        while i < s.len() && (s[i].is_ascii_digit() || s[i] == b'_') {
-            if s[i] == b'_' {
-                underscores = true;
-            } else if e < 10000 {
-                e = e * 10 + i64::from(s[i] - b'0');
-            }
+    Some(Digits {
+        mantissa,
+        mantissa_digits,
+        point: dp,
+        truncated,
+        underscores,
+        end: i,
+    })
+}
+
+/// The exponent that starts at `i`, after its letter: its value, where it ends, and whether it holds an
+/// underscore. `None` when it has no digit.
+fn read_exponent(s: &[u8], mut i: usize) -> Option<(i64, usize, bool)> {
+    let mut sign = 1;
+    match s.get(i)? {
+        b'+' => i += 1,
+        b'-' => {
             i += 1;
+            sign = -1;
         }
-        dp += e * esign;
-    } else if base == 16 {
+        _ => {}
+    }
+    if !s.get(i)?.is_ascii_digit() {
         return None;
     }
-    let exp = if mantissa != 0 {
-        dp - mantissa_digits
+    let (mut e, mut underscores) = (0i64, false);
+    while i < s.len() && (s[i].is_ascii_digit() || s[i] == b'_') {
+        if s[i] == b'_' {
+            underscores = true;
+        } else if e < 10000 {
+            e = e * 10 + i64::from(s[i] - b'0');
+        }
+        i += 1;
+    }
+    Some((e * sign, i, underscores))
+}
+
+/// The longest prefix of `s` that is a float, with what a hex float needs to be built; `None` when it is
+/// malformed.
+fn read_float(s: &[u8]) -> Option<Read> {
+    let (negative, sign_len) = match s.first()? {
+        b'+' => (false, 1),
+        b'-' => (true, 1),
+        _ => (false, 0),
+    };
+    let hex = sign_len + 2 < s.len() && s[sign_len] == b'0' && lower(s[sign_len + 1]) == b'x';
+    let digits = read_digits(s, if hex { sign_len + 2 } else { sign_len }, hex)?;
+    let exp_char = if hex { b'p' } else { b'e' };
+    let (exponent, end, exp_underscores) =
+        if digits.end < s.len() && lower(s[digits.end]) == exp_char {
+            read_exponent(s, digits.end + 1)?
+        } else if hex {
+            return None;
+        } else {
+            (0, digits.end, false)
+        };
+    if (digits.underscores || exp_underscores) && !underscores_ok(&s[..end]) {
+        return None;
+    }
+    let exp = if digits.mantissa != 0 {
+        digits.point + exponent - digits.mantissa_digits
     } else {
         0
     };
-    if underscores && !underscores_ok(&s[..i]) {
-        return None;
-    }
     Some(Read {
-        mantissa,
+        mantissa: digits.mantissa,
         exp,
         negative,
-        truncated,
+        truncated: digits.truncated,
         hex,
-        len: i,
+        len: end,
     })
 }
 
