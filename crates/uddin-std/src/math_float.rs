@@ -235,8 +235,6 @@ fn is_infinite(rt: &mut Rt<'_>, args: &[Value]) -> Result<Value, Exc> {
     }
 }
 
-// ----- the library ---------------------------------------------------------------------------------------
-
 /// Half away from zero.
 pub(crate) fn round_half_away(x: f64) -> f64 {
     const HALF: u64 = 1 << 51;
