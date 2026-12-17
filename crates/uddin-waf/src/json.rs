@@ -142,49 +142,7 @@ impl Reader<'_> {
             }
         }
     }
-}
 
-fn add(open: &mut [Open], value: Json) -> Option<Json> {
-    match open.last_mut() {
-        None => Some(value),
-        Some(Open::Array(items)) => {
-            items.push(value);
-            None
-        }
-        Some(Open::Object(entries, key, index)) => {
-            let k = key.take()?;
-            match index.get(&k) {
-                Some(&at) => entries[at].1 = value,
-                None => {
-                    index.insert(k.clone(), entries.len());
-                    entries.push((k, value));
-                }
-            }
-            None
-        }
-    }
-}
-
-/// What a container that opens leaves: the whole value when it is empty, or a container that is now open.
-enum Opened {
-    Empty(Json),
-    Open,
-}
-
-/// What follows a value: the document when it ends there, or the next member or element.
-enum Next {
-    More,
-    Done(Json),
-}
-
-/// Sets the name whose value is read next in the object that is open.
-fn set_key(open: &mut [Open], name: Vec<u8>) {
-    if let Some(Open::Object(_, key, _)) = open.last_mut() {
-        *key = Some(name);
-    }
-}
-
-impl Reader<'_> {
     /// A member's name and the `:` after it.
     fn member_name(&mut self) -> Option<Vec<u8>> {
         if self.peek() != Some(b'"') {
@@ -264,6 +222,46 @@ impl Reader<'_> {
                 _ => return None,
             }
         }
+    }
+}
+
+fn add(open: &mut [Open], value: Json) -> Option<Json> {
+    match open.last_mut() {
+        None => Some(value),
+        Some(Open::Array(items)) => {
+            items.push(value);
+            None
+        }
+        Some(Open::Object(entries, key, index)) => {
+            let k = key.take()?;
+            match index.get(&k) {
+                Some(&at) => entries[at].1 = value,
+                None => {
+                    index.insert(k.clone(), entries.len());
+                    entries.push((k, value));
+                }
+            }
+            None
+        }
+    }
+}
+
+/// What a container that opens leaves: the whole value when it is empty, or a container that is now open.
+enum Opened {
+    Empty(Json),
+    Open,
+}
+
+/// What follows a value: the document when it ends there, or the next member or element.
+enum Next {
+    More,
+    Done(Json),
+}
+
+/// Sets the name whose value is read next in the object that is open.
+fn set_key(open: &mut [Open], name: Vec<u8>) {
+    if let Some(Open::Object(_, key, _)) = open.last_mut() {
+        *key = Some(name);
     }
 }
 
