@@ -80,192 +80,197 @@ impl Gen<'_> {
     fn typed(&mut self, kind: Kind, d: u32) -> String {
         let leaf = d >= 3 || self.rng.chance(30);
         match kind {
-            Kind::Any => {
-                let k = [
-                    Kind::Num,
-                    Kind::Num,
-                    Kind::Str,
-                    Kind::Str,
-                    Kind::Bool,
-                    Kind::List,
-                    Kind::Map,
-                ][self.rng.below(7)];
-                if self.rng.chance(4) {
-                    return "null".to_owned();
-                }
-                self.typed(k, d)
-            }
-            Kind::Num if leaf => match self.rng.weighted(&[40, 15, 30, 5, 5]) {
-                0 => self.rng.pick(INTS).to_string(),
-                1 => self.rng.pick(FLOATS).to_string(),
-                2 => self.var_of(Kind::Num),
-                3 => self.rng.pick(CONSTS).to_string(),
-                _ => format!("(-{})", self.rng.pick(&INTS[..8])),
-            },
-            Kind::Str if leaf => {
-                if self.rng.chance(60) {
-                    self.rng.pick(STRS).to_string()
-                } else {
-                    self.var_of(Kind::Str)
-                }
-            }
+            Kind::Any => self.any_value(d),
+            Kind::Num if leaf => self.num_leaf(),
+            Kind::Str if leaf => self.str_leaf(),
             Kind::Bool if leaf => ["true", "false"][self.rng.below(2)].to_owned(),
-            Kind::List if leaf => {
-                if self.rng.chance(50) {
-                    self.var_of(Kind::List)
-                } else {
-                    self.list(d)
-                }
+            Kind::List if leaf => self.list_leaf(d),
+            Kind::Map if leaf => self.map_leaf(d),
+            Kind::Num => self.num_expr(d),
+            Kind::Str => self.str_expr(d),
+            Kind::Bool => self.bool_expr(d),
+            Kind::List => self.list_expr(d),
+            Kind::Map => self.map_expr(d),
+        }
+    }
+
+    /// `(left op right)` with both sides of one kind.
+    fn infix(&mut self, op: &str, kind: Kind, d: u32) -> String {
+        format!(
+            "({} {op} {})",
+            self.typed(kind, d + 1),
+            self.typed(kind, d + 1)
+        )
+    }
+
+    /// `(cond ? then : otherwise)` with both branches of one kind.
+    fn ternary(&mut self, kind: Kind, d: u32) -> String {
+        format!(
+            "({} ? {} : {})",
+            self.typed(Kind::Bool, d + 1),
+            self.typed(kind, d + 1),
+            self.typed(kind, d + 1)
+        )
+    }
+
+    /// A call of a two-parameter function of the program, with a number and any value.
+    fn call_two(&mut self, name: &str, d: u32) -> String {
+        format!(
+            "{name}({}, {})",
+            self.typed(Kind::Num, d + 1),
+            self.typed(Kind::Any, d + 1)
+        )
+    }
+
+    fn any_value(&mut self, d: u32) -> String {
+        let k = [
+            Kind::Num,
+            Kind::Num,
+            Kind::Str,
+            Kind::Str,
+            Kind::Bool,
+            Kind::List,
+            Kind::Map,
+        ][self.rng.below(7)];
+        if self.rng.chance(4) {
+            return "null".to_owned();
+        }
+        self.typed(k, d)
+    }
+
+    fn num_leaf(&mut self) -> String {
+        match self.rng.weighted(&[40, 15, 30, 5, 5]) {
+            0 => self.rng.pick(INTS).to_string(),
+            1 => self.rng.pick(FLOATS).to_string(),
+            2 => self.var_of(Kind::Num),
+            3 => self.rng.pick(CONSTS).to_string(),
+            _ => format!("(-{})", self.rng.pick(&INTS[..8])),
+        }
+    }
+
+    fn str_leaf(&mut self) -> String {
+        if self.rng.chance(60) {
+            self.rng.pick(STRS).to_string()
+        } else {
+            self.var_of(Kind::Str)
+        }
+    }
+
+    fn list_leaf(&mut self, d: u32) -> String {
+        if self.rng.chance(50) {
+            self.var_of(Kind::List)
+        } else {
+            self.list(d)
+        }
+    }
+
+    fn map_leaf(&mut self, d: u32) -> String {
+        if self.rng.chance(50) {
+            self.var_of(Kind::Map)
+        } else {
+            self.map(d)
+        }
+    }
+
+    fn num_expr(&mut self, d: u32) -> String {
+        match self.rng.weighted(&[40, 10, 6, 8, 10, 8, 10, 8]) {
+            0 => {
+                let op = ["+", "-", "*", "**"][self.rng.below(4)];
+                self.infix(op, Kind::Num, d)
             }
-            Kind::Map if leaf => {
-                if self.rng.chance(50) {
-                    self.var_of(Kind::Map)
+            1 => {
+                let op = ["/", "%"][self.rng.below(2)];
+                let rhs = if self.rng.chance(85) {
+                    self.rng.pick(&INTS[1..10]).to_string()
                 } else {
-                    self.map(d)
-                }
-            }
-            Kind::Num => match self.rng.weighted(&[40, 10, 6, 8, 10, 8, 10, 8]) {
-                0 => {
-                    let op = ["+", "-", "*", "**"][self.rng.below(4)];
-                    format!(
-                        "({} {op} {})",
-                        self.typed(Kind::Num, d + 1),
-                        self.typed(Kind::Num, d + 1)
-                    )
-                }
-                1 => {
-                    let op = ["/", "%"][self.rng.below(2)];
-                    let rhs = if self.rng.chance(85) {
-                        self.rng.pick(&INTS[1..10]).to_string()
-                    } else {
-                        self.typed(Kind::Num, d + 1)
-                    };
-                    format!("({} {op} {rhs})", self.typed(Kind::Num, d + 1))
-                }
-                2 => format!("(-{})", self.typed(Kind::Num, d + 1)),
-                3 => {
-                    let k = [Kind::Str, Kind::List, Kind::Map][self.rng.below(3)];
-                    format!("len({})", self.typed(k, d + 1))
-                }
-                4 => format!(
-                    "({} ? {} : {})",
-                    self.typed(Kind::Bool, d + 1),
-                    self.typed(Kind::Num, d + 1),
                     self.typed(Kind::Num, d + 1)
-                ),
-                5 => format!(
-                    "f0({}, {})",
-                    self.typed(Kind::Num, d + 1),
-                    self.typed(Kind::Any, d + 1)
-                ),
-                6 => format!("({})[{}]", self.var_of(Kind::List), self.rng.range(0, 3)),
-                _ => format!(
-                    "g0({}, {})",
-                    self.typed(Kind::Num, d + 1),
-                    self.typed(Kind::Any, d + 1)
-                ),
-            },
-            Kind::Str => match self.rng.weighted(&[40, 15, 10, 15, 10, 10]) {
-                0 => format!(
-                    "({} + {})",
-                    self.typed(Kind::Str, d + 1),
-                    self.typed(Kind::Str, d + 1)
-                ),
-                1 => format!("str({})", self.typed(Kind::Any, d + 1)),
-                2 => format!("typeof({})", self.typed(Kind::Any, d + 1)),
-                3 => format!(
-                    "({} * {})",
-                    self.typed(Kind::Str, d + 1),
-                    self.rng.range(0, 4)
-                ),
-                4 => format!(
-                    "({})[{}]",
-                    self.typed(Kind::Str, d + 1),
-                    self.rng.pick(&["0", "1", "(-1)", "2", "5"])
-                ),
-                _ => format!(
-                    "({} ? {} : {})",
-                    self.typed(Kind::Bool, d + 1),
-                    self.typed(Kind::Str, d + 1),
-                    self.typed(Kind::Str, d + 1)
-                ),
-            },
-            Kind::Bool => match self.rng.weighted(&[25, 20, 15, 10, 10, 10, 10]) {
-                0 => {
-                    let op = ["==", "!=", "<", "<=", ">", ">="][self.rng.below(6)];
-                    let k = [Kind::Num, Kind::Str, Kind::List, Kind::Any][self.rng.below(4)];
-                    format!("({} {op} {})", self.typed(k, d + 1), self.typed(k, d + 1))
-                }
-                1 => {
-                    let op = ["and", "or", "xor"][self.rng.below(3)];
-                    format!(
-                        "({} {op} {})",
-                        self.typed(Kind::Bool, d + 1),
-                        self.typed(Kind::Bool, d + 1)
-                    )
-                }
-                2 => format!("(not {})", self.typed(Kind::Bool, d + 1)),
-                3 => format!(
-                    "({} in {})",
-                    self.typed(Kind::Str, d + 1),
-                    self.typed(Kind::Str, d + 1)
-                ),
-                4 => format!(
-                    "({} in {})",
-                    self.typed(Kind::Any, d + 1),
-                    self.typed(Kind::List, d + 1)
-                ),
-                5 => format!(
-                    "({} in {})",
-                    self.typed(Kind::Str, d + 1),
-                    self.typed(Kind::Map, d + 1)
-                ),
-                _ => format!(
-                    "({} == {})",
-                    self.typed(Kind::Any, d + 1),
-                    self.typed(Kind::Any, d + 1)
-                ),
-            },
-            Kind::List => match self.rng.weighted(&[30, 20, 15, 10, 15, 10]) {
-                0 => self.list(d),
-                1 => format!(
-                    "({} + {})",
-                    self.typed(Kind::List, d + 1),
-                    self.typed(Kind::List, d + 1)
-                ),
-                2 => format!(
-                    "({} * {})",
-                    self.typed(Kind::List, d + 1),
-                    self.rng.range(0, 3)
-                ),
-                3 => format!("f1({})", self.typed(Kind::Any, d + 1)),
-                4 => format!(
-                    "({} ? {} : {})",
-                    self.typed(Kind::Bool, d + 1),
-                    self.typed(Kind::List, d + 1),
-                    self.typed(Kind::List, d + 1)
-                ),
-                _ => format!("mk({})", self.typed(Kind::Any, d + 1)),
-            },
-            Kind::Map => match self.rng.weighted(&[40, 25, 20, 15]) {
-                0 => self.map(d),
-                1 => format!(
-                    "({} + {})",
-                    self.typed(Kind::Map, d + 1),
-                    self.typed(Kind::Map, d + 1)
-                ),
-                2 => format!(
-                    "({} ? {} : {})",
-                    self.typed(Kind::Bool, d + 1),
-                    self.typed(Kind::Map, d + 1),
-                    self.typed(Kind::Map, d + 1)
-                ),
-                _ => format!(
-                    "({}).{}",
-                    self.typed(Kind::Map, d + 1),
-                    ["a", "b", "k"][self.rng.below(3)]
-                ),
-            },
+                };
+                format!("({} {op} {rhs})", self.typed(Kind::Num, d + 1))
+            }
+            2 => format!("(-{})", self.typed(Kind::Num, d + 1)),
+            3 => {
+                let k = [Kind::Str, Kind::List, Kind::Map][self.rng.below(3)];
+                format!("len({})", self.typed(k, d + 1))
+            }
+            4 => self.ternary(Kind::Num, d),
+            5 => self.call_two("f0", d),
+            6 => format!("({})[{}]", self.var_of(Kind::List), self.rng.range(0, 3)),
+            _ => self.call_two("g0", d),
+        }
+    }
+
+    fn str_expr(&mut self, d: u32) -> String {
+        match self.rng.weighted(&[40, 15, 10, 15, 10, 10]) {
+            0 => self.infix("+", Kind::Str, d),
+            1 => format!("str({})", self.typed(Kind::Any, d + 1)),
+            2 => format!("typeof({})", self.typed(Kind::Any, d + 1)),
+            3 => format!(
+                "({} * {})",
+                self.typed(Kind::Str, d + 1),
+                self.rng.range(0, 4)
+            ),
+            4 => format!(
+                "({})[{}]",
+                self.typed(Kind::Str, d + 1),
+                self.rng.pick(&["0", "1", "(-1)", "2", "5"])
+            ),
+            _ => self.ternary(Kind::Str, d),
+        }
+    }
+
+    fn bool_expr(&mut self, d: u32) -> String {
+        match self.rng.weighted(&[25, 20, 15, 10, 10, 10, 10]) {
+            0 => {
+                let op = ["==", "!=", "<", "<=", ">", ">="][self.rng.below(6)];
+                let k = [Kind::Num, Kind::Str, Kind::List, Kind::Any][self.rng.below(4)];
+                self.infix(op, k, d)
+            }
+            1 => {
+                let op = ["and", "or", "xor"][self.rng.below(3)];
+                self.infix(op, Kind::Bool, d)
+            }
+            2 => format!("(not {})", self.typed(Kind::Bool, d + 1)),
+            3 => self.membership(Kind::Str, Kind::Str, d),
+            4 => self.membership(Kind::Any, Kind::List, d),
+            5 => self.membership(Kind::Str, Kind::Map, d),
+            _ => self.infix("==", Kind::Any, d),
+        }
+    }
+
+    /// `(item in container)`.
+    fn membership(&mut self, item: Kind, container: Kind, d: u32) -> String {
+        format!(
+            "({} in {})",
+            self.typed(item, d + 1),
+            self.typed(container, d + 1)
+        )
+    }
+
+    fn list_expr(&mut self, d: u32) -> String {
+        match self.rng.weighted(&[30, 20, 15, 10, 15, 10]) {
+            0 => self.list(d),
+            1 => self.infix("+", Kind::List, d),
+            2 => format!(
+                "({} * {})",
+                self.typed(Kind::List, d + 1),
+                self.rng.range(0, 3)
+            ),
+            3 => format!("f1({})", self.typed(Kind::Any, d + 1)),
+            4 => self.ternary(Kind::List, d),
+            _ => format!("mk({})", self.typed(Kind::Any, d + 1)),
+        }
+    }
+
+    fn map_expr(&mut self, d: u32) -> String {
+        match self.rng.weighted(&[40, 25, 20, 15]) {
+            0 => self.map(d),
+            1 => self.infix("+", Kind::Map, d),
+            2 => self.ternary(Kind::Map, d),
+            _ => format!(
+                "({}).{}",
+                self.typed(Kind::Map, d + 1),
+                ["a", "b", "k"][self.rng.below(3)]
+            ),
         }
     }
 
@@ -285,16 +290,8 @@ impl Gen<'_> {
 
     fn call_stmt(&mut self) -> String {
         match self.rng.weighted(&[30, 20, 20, 10, 10, 10]) {
-            0 => format!(
-                "f0({}, {})",
-                self.typed(Kind::Num, 1),
-                self.typed(Kind::Any, 1)
-            ),
-            1 => format!(
-                "g0({}, {})",
-                self.typed(Kind::Num, 1),
-                self.typed(Kind::Any, 1)
-            ),
+            0 => self.call_two("f0", 0),
+            1 => self.call_two("g0", 0),
             2 => format!(
                 "g0({}, {}...)",
                 self.typed(Kind::Num, 1),
