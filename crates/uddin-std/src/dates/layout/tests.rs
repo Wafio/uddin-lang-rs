@@ -490,6 +490,16 @@ fn reads_each_element_and_words_each_refusal() {
         ),
         (
             "2006-01-02 15:04 -0700",
+            "2023-12-25 10:30 +25zz",
+            "parsing time \"2023-12-25 10:30 +25zz\": time zone offset hour out of range",
+        ),
+        (
+            "2006-01-02 15:04 -0700",
+            "2023-12-25 10:30 x2500",
+            "parsing time \"2023-12-25 10:30 x2500\": time zone offset hour out of range",
+        ),
+        (
+            "2006-01-02 15:04 -0700",
             "2023-12-25 10:30 +0560",
             "1703478600 0 zone",
         ),
