@@ -210,8 +210,6 @@ impl<'a> Parser<'a> {
         mem::take(&mut self.value)
     }
 
-    // ---- statements ----
-
     fn statements(&mut self, end: TokenKind) -> ParseResult<Block> {
         let mut out = Vec::new();
         while self.token != end && self.token != TokenKind::Eof {
@@ -491,8 +489,6 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::CloseParen)?;
         Ok((params, got_ellipsis))
     }
-
-    // ---- expressions ----
 
     fn expression(&mut self) -> ParseResult<ExprBox> {
         self.enter_nesting()?;
@@ -843,7 +839,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-// ---- node construction, kept out of the recursive functions (see the module comment) ----
+// Node construction, kept out of the recursive functions (see the module comment).
 
 fn build_variable(position: Position, name: String) -> ExprBox {
     Box::new(Expr::Variable { position, name })

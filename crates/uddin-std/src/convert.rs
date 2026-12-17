@@ -265,25 +265,23 @@ struct Read {
     len: usize,
 }
 
-/// The longest prefix of `s` that is a float, with what a hex float needs to be built; `None` when it is
-/// malformed.
-fn read_float(s: &[u8]) -> Option<Read> {
+/// The digits of a number before its exponent.
+struct Digits {
+    mantissa: u64,
+    /// How many digits went into `mantissa`, in bits for a hex number.
+    mantissa_digits: i64,
+    /// How many digits the point sits after the first significant one, in bits for a hex number.
+    point: i64,
+    truncated: bool,
+    underscores: bool,
+    end: usize,
+}
+
+/// The digits from `start`, with at most one point and underscores among them; `None` when there is no digit.
+fn read_digits(s: &[u8], start: usize, hex: bool) -> Option<Digits> {
+    let (base, max_digits) = if hex { (16u64, 16) } else { (10u64, 19) };
+    let mut i = start;
     let mut underscores = false;
-    let mut i = 0;
-    let mut negative = false;
-    match s.first()? {
-        b'+' => i += 1,
-        b'-' => {
-            i += 1;
-            negative = true;
-        }
-        _ => {}
-    }
-    let (mut base, mut max_digits, mut exp_char, mut hex) = (10u64, 19, b'e', false);
-    if i + 2 < s.len() && s[i] == b'0' && lower(s[i + 1]) == b'x' {
-        (base, max_digits, exp_char, hex) = (16, 16, b'p', true);
-        i += 2;
-    }
     let (mut saw_dot, mut saw_digits, mut truncated) = (false, false, false);
     let (mut digits, mut mantissa_digits, mut dp): (i64, i64, i64) = (0, 0, 0);
     let mut mantissa: u64 = 0;
@@ -310,7 +308,7 @@ fn read_float(s: &[u8]) -> Option<Read> {
                     truncated = true;
                 }
             }
-        } else if base == 16 && (b'a'..=b'f').contains(&lower(c)) {
+        } else if hex && (b'a'..=b'f').contains(&lower(c)) {
             saw_digits = true;
             digits += 1;
             if mantissa_digits < max_digits {
@@ -330,52 +328,81 @@ fn read_float(s: &[u8]) -> Option<Read> {
     if !saw_dot {
         dp = digits;
     }
-    if base == 16 {
+    if hex {
         dp *= 4;
         mantissa_digits *= 4;
     }
-    if i < s.len() && lower(s[i]) == exp_char {
-        i += 1;
-        let mut esign = 1;
-        match s.get(i)? {
-            b'+' => i += 1,
-            b'-' => {
-                i += 1;
-                esign = -1;
-            }
-            _ => {}
-        }
-        if !s.get(i)?.is_ascii_digit() {
-            return None;
-        }
-        let mut e: i64 = 0;
-        while i < s.len() && (s[i].is_ascii_digit() || s[i] == b'_') {
-            if s[i] == b'_' {
-                underscores = true;
-            } else if e < 10000 {
-                e = e * 10 + i64::from(s[i] - b'0');
-            }
+    Some(Digits {
+        mantissa,
+        mantissa_digits,
+        point: dp,
+        truncated,
+        underscores,
+        end: i,
+    })
+}
+
+/// The exponent that starts at `i`, after its letter: its value, where it ends, and whether it holds an
+/// underscore. `None` when it has no digit.
+fn read_exponent(s: &[u8], mut i: usize) -> Option<(i64, usize, bool)> {
+    let mut sign = 1;
+    match s.get(i)? {
+        b'+' => i += 1,
+        b'-' => {
             i += 1;
+            sign = -1;
         }
-        dp += e * esign;
-    } else if base == 16 {
+        _ => {}
+    }
+    if !s.get(i)?.is_ascii_digit() {
         return None;
     }
-    let exp = if mantissa != 0 {
-        dp - mantissa_digits
+    let (mut e, mut underscores) = (0i64, false);
+    while i < s.len() && (s[i].is_ascii_digit() || s[i] == b'_') {
+        if s[i] == b'_' {
+            underscores = true;
+        } else if e < 10000 {
+            e = e * 10 + i64::from(s[i] - b'0');
+        }
+        i += 1;
+    }
+    Some((e * sign, i, underscores))
+}
+
+/// The longest prefix of `s` that is a float, with what a hex float needs to be built; `None` when it is
+/// malformed.
+fn read_float(s: &[u8]) -> Option<Read> {
+    let (negative, sign_len) = match s.first()? {
+        b'+' => (false, 1),
+        b'-' => (true, 1),
+        _ => (false, 0),
+    };
+    let hex = sign_len + 2 < s.len() && s[sign_len] == b'0' && lower(s[sign_len + 1]) == b'x';
+    let digits = read_digits(s, if hex { sign_len + 2 } else { sign_len }, hex)?;
+    let exp_char = if hex { b'p' } else { b'e' };
+    let (exponent, end, exp_underscores) =
+        if digits.end < s.len() && lower(s[digits.end]) == exp_char {
+            read_exponent(s, digits.end + 1)?
+        } else if hex {
+            return None;
+        } else {
+            (0, digits.end, false)
+        };
+    if (digits.underscores || exp_underscores) && !underscores_ok(&s[..end]) {
+        return None;
+    }
+    let exp = if digits.mantissa != 0 {
+        digits.point + exponent - digits.mantissa_digits
     } else {
         0
     };
-    if underscores && !underscores_ok(&s[..i]) {
-        return None;
-    }
     Some(Read {
-        mantissa,
+        mantissa: digits.mantissa,
         exp,
         negative,
-        truncated,
+        truncated: digits.truncated,
         hex,
-        len: i,
+        len: end,
     })
 }
 
@@ -530,5 +557,150 @@ mod tests {
             assert_eq!(float_of(text), want, "{text:?}");
         }
         assert!(matches!(float_of("nan"), Value(f) if f.is_nan()));
+    }
+
+    #[test]
+    fn reads_floats_of_every_shape() {
+        for (text, want) in [
+            ("0", "Value(0.0)"),
+            ("-0", "Value(-0.0)"),
+            ("+0", "Value(0.0)"),
+            ("0.0", "Value(0.0)"),
+            ("-0.0", "Value(-0.0)"),
+            ("00123", "Value(123.0)"),
+            ("0.000", "Value(0.0)"),
+            (".0", "Value(0.0)"),
+            ("-.5", "Value(-0.5)"),
+            ("+.5e1", "Value(5.0)"),
+            ("1.e2", "Value(100.0)"),
+            (
+                "123456789012345678901234567890",
+                "Value(1.2345678901234568e29)",
+            ),
+            ("0.000000000000000000000000001", "Value(1e-27)"),
+            (
+                "1234567890.1234567890123456789",
+                "Value(1234567890.1234567)",
+            ),
+            ("12345678901234567890.5", "Value(1.2345678901234567e19)"),
+            ("9007199254740993", "Value(9007199254740992.0)"),
+            (
+                "9007199254740993.0000000000000000000001",
+                "Value(9007199254740994.0)",
+            ),
+            (
+                "100000000000000000000000000000000000000000e-30",
+                "Value(100000000000.0)",
+            ),
+            ("1e-400", "Value(0.0)"),
+            ("1e308", "Value(1e308)"),
+            ("1.7976931348623157e308", "Value(1.7976931348623157e308)"),
+            ("1.7976931348623159e308", "Range(inf)"),
+            ("4.9e-324", "Value(5e-324)"),
+            ("2.4703282292062327e-324", "Value(0.0)"),
+            ("0x1p0", "Value(1.0)"),
+            ("0x.8p1", "Value(1.0)"),
+            ("0x1.8p1", "Value(3.0)"),
+            ("0X1P-1", "Value(0.5)"),
+            ("0x1_0p0", "Value(16.0)"),
+            ("0xFFFFFFFFFFFFFFFFFFFF.8p0", "Value(1.2089258196146292e24)"),
+            ("0x1p-1075", "Value(0.0)"),
+            ("0x1p-1074", "Value(5e-324)"),
+            ("0x1p-1076", "Value(0.0)"),
+            ("0x1.fffffffffffffp1023", "Value(1.7976931348623157e308)"),
+            ("0x1.fffffffffffff8p1023", "Range(inf)"),
+            ("0x1.fffffffffffff7p1023", "Value(1.7976931348623157e308)"),
+            ("0x1p+4", "Value(16.0)"),
+            ("0x1p+", "Syntax"),
+            ("0x1p", "Syntax"),
+            ("0x.p1", "Syntax"),
+            ("0x", "Syntax"),
+            ("0x_", "Syntax"),
+            ("0x1.2.3p1", "Syntax"),
+            ("0x1.8", "Syntax"),
+            ("0x0p0", "Value(0.0)"),
+            ("-0x1p3", "Value(-8.0)"),
+            ("+0x1p3", "Value(8.0)"),
+            ("0x1p3.5", "Syntax"),
+            ("0x000000001p0", "Value(1.0)"),
+            ("0x00000000000000000001p0", "Value(1.0)"),
+            ("0x1000000000000000000001p0", "Value(1.9342813113834067e25)"),
+            ("0xabcdefp-4", "Value(703710.9375)"),
+            ("0xABCDEFP-4", "Value(703710.9375)"),
+            ("0xg", "Syntax"),
+            ("0x1pa", "Syntax"),
+            ("1.2.3", "Syntax"),
+            ("1e5e5", "Syntax"),
+            ("1e+", "Syntax"),
+            ("1e-", "Syntax"),
+            ("1e+5_", "Syntax"),
+            ("1e_5", "Syntax"),
+            ("1_e5", "Syntax"),
+            ("1e5_0", "Value(1e50)"),
+            ("1e1_0", "Value(10000000000.0)"),
+            ("1_000_000", "Value(1000000.0)"),
+            ("1__000", "Syntax"),
+            ("1_.5", "Syntax"),
+            ("1._5", "Syntax"),
+            ("0b11", "Syntax"),
+            ("0o17", "Syntax"),
+            ("0_1", "Value(1.0)"),
+            ("1p5", "Syntax"),
+            ("1e5f", "Syntax"),
+            ("1.5e", "Syntax"),
+            ("1.5e+x", "Syntax"),
+            ("infinity", "Value(inf)"),
+            ("Inf", "Value(inf)"),
+            ("+inf", "Value(inf)"),
+            ("-INF", "Value(-inf)"),
+            ("infin", "Syntax"),
+            ("infinityx", "Syntax"),
+            ("-infinity", "Value(-inf)"),
+            ("in", "Syntax"),
+            ("nan", "Value(NaN)"),
+            ("NaN", "Value(NaN)"),
+            ("+nan", "Syntax"),
+            ("-nan", "Syntax"),
+            ("nanx", "Syntax"),
+            ("na", "Syntax"),
+            ("1e10000000000", "Range(inf)"),
+            ("1e-10000000000", "Value(0.0)"),
+            ("0e999999", "Value(0.0)"),
+            ("0x0p9999", "Value(0.0)"),
+            ("1e9999", "Range(inf)"),
+            ("1e-9999", "Value(0.0)"),
+            ("00x10", "Syntax"),
+            ("0x10", "Syntax"),
+            ("0.5.", "Syntax"),
+            ("-", "Syntax"),
+            ("+", "Syntax"),
+            ("--1", "Syntax"),
+            ("+-1", "Syntax"),
+            ("1 ", "Syntax"),
+            ("\t1", "Syntax"),
+            ("1\0", "Syntax"),
+            ("١", "Syntax"),
+            ("1e0001", "Value(10.0)"),
+            ("1e00", "Value(1.0)"),
+            ("5e-1", "Value(0.5)"),
+            ("0.1", "Value(0.1)"),
+            ("0.3", "Value(0.3)"),
+            ("2.2250738585072014e-308", "Value(2.2250738585072014e-308)"),
+            ("2.2250738585072011e-308", "Value(2.225073858507201e-308)"),
+            ("123456789012345678", "Value(1.2345678901234568e17)"),
+            ("1234567890123456789", "Value(1.2345678901234568e18)"),
+            ("12345678901234567890", "Value(1.2345678901234567e19)"),
+            ("0.1234567890123456789", "Value(0.12345678901234568)"),
+            (
+                "0.00000000000000000001234567890123456789",
+                "Value(1.2345678901234569e-20)",
+            ),
+            ("1.0000000000000000000000000000000000000001", "Value(1.0)"),
+            ("0x1.0000000000000000000001p0", "Value(1.0)"),
+            ("0x1.00000000000008p0", "Value(1.0)"),
+            ("0x1.00000000000018p0", "Value(1.0000000000000004)"),
+        ] {
+            assert_eq!(format!("{:?}", float_of(text)), want, "{text:?}");
+        }
     }
 }
