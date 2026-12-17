@@ -165,54 +165,124 @@ fn add(open: &mut [Open], value: Json) -> Option<Json> {
     }
 }
 
+/// What a container that opens leaves: the whole value when it is empty, or a container that is now open.
+enum Opened {
+    Empty(Json),
+    Open,
+}
+
+/// What follows a value: the document when it ends there, or the next member or element.
+enum Next {
+    More,
+    Done(Json),
+}
+
+/// Sets the name whose value is read next in the object that is open.
+fn set_key(open: &mut [Open], name: Vec<u8>) {
+    if let Some(Open::Object(_, key, _)) = open.last_mut() {
+        *key = Some(name);
+    }
+}
+
+impl Reader<'_> {
+    /// A member's name and the `:` after it.
+    fn member_name(&mut self) -> Option<Vec<u8>> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        let name = self.string()?;
+        self.skip_space();
+        if self.peek() != Some(b':') {
+            return None;
+        }
+        self.at += 1;
+        Some(name)
+    }
+
+    /// An array that starts at the cursor.
+    fn open_array(&mut self, open: &mut Vec<Open>) -> Option<Opened> {
+        self.at += 1;
+        if open.len() >= MAX_DEPTH {
+            return None;
+        }
+        self.skip_space();
+        if self.peek() == Some(b']') {
+            self.at += 1;
+            return Some(Opened::Empty(Json::Array(Vec::new())));
+        }
+        open.push(Open::Array(Vec::new()));
+        Some(Opened::Open)
+    }
+
+    /// An object that starts at the cursor, with the name of its first member read.
+    fn open_object(&mut self, open: &mut Vec<Open>) -> Option<Opened> {
+        self.at += 1;
+        if open.len() >= MAX_DEPTH {
+            return None;
+        }
+        self.skip_space();
+        if self.peek() == Some(b'}') {
+            self.at += 1;
+            return Some(Opened::Empty(Json::Object(Vec::new())));
+        }
+        open.push(Open::Object(Vec::new(), None, HashMap::new()));
+        let name = self.member_name()?;
+        set_key(open, name);
+        Some(Opened::Open)
+    }
+
+    /// Puts `value` where it belongs, then closes every container the text closes, up to the next member or
+    /// element, or the end of the document.
+    fn after_value(&mut self, open: &mut Vec<Open>, value: Json) -> Option<Next> {
+        let mut done = add(open, value);
+        loop {
+            if let Some(v) = done {
+                self.skip_space();
+                return (self.at == self.text.len()).then_some(Next::Done(v));
+            }
+            self.skip_space();
+            match (self.peek()?, open.last()?) {
+                (b',', Open::Array(_)) => {
+                    self.at += 1;
+                    return Some(Next::More);
+                }
+                (b',', Open::Object(..)) => {
+                    self.at += 1;
+                    self.skip_space();
+                    let name = self.member_name()?;
+                    set_key(open, name);
+                    return Some(Next::More);
+                }
+                (b']', Open::Array(_)) | (b'}', Open::Object(..)) => {
+                    self.at += 1;
+                    let closed = match open.pop()? {
+                        Open::Array(items) => Json::Array(items),
+                        Open::Object(entries, ..) => Json::Object(entries),
+                    };
+                    done = add(open, closed);
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
 /// The value `text` holds, or `None` when it is not one JSON document.
 pub fn parse_json(text: &[u8]) -> Option<Json> {
     let mut r = Reader { text, at: 0 };
     let mut open: Vec<Open> = Vec::new();
     loop {
         r.skip_space();
-        // A value starts here, or the container on top ends.
+        // A value starts here, or a container opens.
         let value = match r.peek()? {
-            b'[' => {
-                r.at += 1;
-                if open.len() >= MAX_DEPTH {
-                    return None;
-                }
-                r.skip_space();
-                if r.peek() == Some(b']') {
-                    r.at += 1;
-                    Json::Array(Vec::new())
-                } else {
-                    open.push(Open::Array(Vec::new()));
-                    continue;
-                }
-            }
-            b'{' => {
-                r.at += 1;
-                if open.len() >= MAX_DEPTH {
-                    return None;
-                }
-                r.skip_space();
-                if r.peek() == Some(b'}') {
-                    r.at += 1;
-                    Json::Object(Vec::new())
-                } else {
-                    open.push(Open::Object(Vec::new(), None, HashMap::new()));
-                    if r.peek() != Some(b'"') {
-                        return None;
-                    }
-                    let name = r.string()?;
-                    r.skip_space();
-                    if r.peek() != Some(b':') {
-                        return None;
-                    }
-                    r.at += 1;
-                    if let Some(Open::Object(_, key, _)) = open.last_mut() {
-                        *key = Some(name);
-                    }
-                    continue;
-                }
-            }
+            b'[' => match r.open_array(&mut open)? {
+                Opened::Empty(value) => value,
+                Opened::Open => continue,
+            },
+            b'{' => match r.open_object(&mut open)? {
+                Opened::Empty(value) => value,
+                Opened::Open => continue,
+            },
             b'"' => Json::String(r.string()?),
             b't' => {
                 r.word(b"true")?;
@@ -228,46 +298,8 @@ pub fn parse_json(text: &[u8]) -> Option<Json> {
             }
             _ => r.number()?,
         };
-        // Put the value where it belongs, then close every container the text closes.
-        let mut done = add(&mut open, value);
-        loop {
-            if let Some(v) = done {
-                r.skip_space();
-                return (r.at == r.text.len()).then_some(v);
-            }
-            r.skip_space();
-            match (r.peek()?, open.last()?) {
-                (b',', Open::Array(_)) => {
-                    r.at += 1;
-                    break;
-                }
-                (b',', Open::Object(..)) => {
-                    r.at += 1;
-                    r.skip_space();
-                    if r.peek() != Some(b'"') {
-                        return None;
-                    }
-                    let name = r.string()?;
-                    r.skip_space();
-                    if r.peek() != Some(b':') {
-                        return None;
-                    }
-                    r.at += 1;
-                    if let Some(Open::Object(_, key, _)) = open.last_mut() {
-                        *key = Some(name);
-                    }
-                    break;
-                }
-                (b']', Open::Array(_)) | (b'}', Open::Object(..)) => {
-                    r.at += 1;
-                    let closed = match open.pop()? {
-                        Open::Array(items) => Json::Array(items),
-                        Open::Object(entries, ..) => Json::Object(entries),
-                    };
-                    done = add(&mut open, closed);
-                }
-                _ => return None,
-            }
+        if let Next::Done(document) = r.after_value(&mut open, value)? {
+            return Some(document);
         }
     }
 }
