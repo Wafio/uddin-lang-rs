@@ -260,44 +260,44 @@ impl Strays {
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
-}
 
-fn scope_expr<'a>(e: &'a Expr, in_loop: bool, stack: &mut Vec<Scoped<'a>>) {
-    match e {
-        Expr::Literal { .. } | Expr::Variable { .. } => {}
-        Expr::Binary { left, right, .. } => {
-            stack.extend([Scoped::Expr(left, in_loop), Scoped::Expr(right, in_loop)]);
-        }
-        Expr::Unary { operand, .. } => stack.push(Scoped::Expr(operand, in_loop)),
-        Expr::Ternary {
-            cond,
-            then,
-            otherwise,
-            ..
-        } => stack.extend([
-            Scoped::Expr(cond, in_loop),
-            Scoped::Expr(then, in_loop),
-            Scoped::Expr(otherwise, in_loop),
-        ]),
-        Expr::Call { function, args, .. } => {
-            stack.push(Scoped::Expr(function, in_loop));
-            stack.extend(args.iter().map(|a| Scoped::Expr(a, in_loop)));
-        }
-        Expr::List { values, .. } => {
-            stack.extend(values.iter().map(|v| Scoped::Expr(v, in_loop)));
-        }
-        Expr::Map { items, .. } => {
-            for (k, v) in items {
-                stack.extend([Scoped::Expr(k, in_loop), Scoped::Expr(v, in_loop)]);
+    fn expr<'a>(e: &'a Expr, in_loop: bool, stack: &mut Vec<Scoped<'a>>) {
+        match e {
+            Expr::Literal { .. } | Expr::Variable { .. } => {}
+            Expr::Binary { left, right, .. } => {
+                stack.extend([Scoped::Expr(left, in_loop), Scoped::Expr(right, in_loop)]);
             }
+            Expr::Unary { operand, .. } => stack.push(Scoped::Expr(operand, in_loop)),
+            Expr::Ternary {
+                cond,
+                then,
+                otherwise,
+                ..
+            } => stack.extend([
+                Scoped::Expr(cond, in_loop),
+                Scoped::Expr(then, in_loop),
+                Scoped::Expr(otherwise, in_loop),
+            ]),
+            Expr::Call { function, args, .. } => {
+                stack.push(Scoped::Expr(function, in_loop));
+                stack.extend(args.iter().map(|a| Scoped::Expr(a, in_loop)));
+            }
+            Expr::List { values, .. } => {
+                stack.extend(values.iter().map(|v| Scoped::Expr(v, in_loop)));
+            }
+            Expr::Map { items, .. } => {
+                for (k, v) in items {
+                    stack.extend([Scoped::Expr(k, in_loop), Scoped::Expr(v, in_loop)]);
+                }
+            }
+            Expr::Function { body, .. } => stack.push(Scoped::Block(body, false)),
+            Expr::Subscript {
+                container, index, ..
+            } => stack.extend([
+                Scoped::Expr(container, in_loop),
+                Scoped::Expr(index, in_loop),
+            ]),
         }
-        Expr::Function { body, .. } => stack.push(Scoped::Block(body, false)),
-        Expr::Subscript {
-            container, index, ..
-        } => stack.extend([
-            Scoped::Expr(container, in_loop),
-            Scoped::Expr(index, in_loop),
-        ]),
     }
 }
 
@@ -313,7 +313,7 @@ fn stray_jump(ast: &Ast) -> Option<(Position, &'static str)> {
                     strays.stmt(s, in_loop, &mut stack);
                 }
             }
-            Scoped::Expr(e, in_loop) => scope_expr(e, in_loop, &mut stack),
+            Scoped::Expr(e, in_loop) => Strays::expr(e, in_loop, &mut stack),
         }
     }
     strays.first
