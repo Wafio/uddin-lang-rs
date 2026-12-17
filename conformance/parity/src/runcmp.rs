@@ -249,6 +249,7 @@ fn shape_of(go: &Value) -> String {
 struct Settings {
     show: u64,
     auto: bool,
+    shapes: bool,
     intended: HashMap<String, Value>,
     rows: Option<HashSet<String>>,
 }
@@ -261,7 +262,7 @@ struct Sinks {
 
 /// A case whose results differ: its id, the two result lines as they were read, and the case itself when the run
 /// has the cases.
-struct Pair<'a> {
+struct Difference<'a> {
     id: &'a Value,
     go: &'a str,
     rust: &'a str,
@@ -305,9 +306,9 @@ impl Tally {
         what: String,
         settings: &Settings,
         sinks: &mut Sinks,
-        pair: &Pair<'_>,
+        difference: &Difference<'_>,
     ) -> io::Result<()> {
-        let Pair { id, go, rust, case } = *pair;
+        let Difference { id, go, rust, case } = *difference;
         self.bad += 1;
         *self.kinds.entry(what.clone()).or_default() += 1;
         if self.bad <= settings.show {
@@ -345,7 +346,7 @@ impl Tally {
         }
     }
 
-    fn print_summary(&self, args: &Args) {
+    fn print_summary(&self, settings: &Settings) {
         let known_total: u64 = self.knowns.values().sum();
         println!(
             "{} cases: {} not yet ported, {} equal, {} intended differences, {known_total} known differences, {} differ",
@@ -354,7 +355,7 @@ impl Tally {
         for (defect, n) in &self.intends {
             println!("  intended: {n} x {defect}");
         }
-        if flag_set(args, "--shapes") {
+        if settings.shapes {
             let line: Vec<String> = self
                 .shapes
                 .iter()
@@ -383,6 +384,7 @@ pub fn compare_run(args: &Args) -> io::Result<bool> {
     let mut sinks = Sinks { out, retry };
     let show = args.number("--show", 20)?;
     let auto = flag_set(args, "--auto-known");
+    let shapes = flag_set(args, "--shapes");
     let intended = match args.get("--intended") {
         Some(p) => read_intended(Path::new(p))?,
         None => HashMap::new(),
@@ -394,6 +396,7 @@ pub fn compare_run(args: &Args) -> io::Result<bool> {
     let settings = Settings {
         show,
         auto,
+        shapes,
         intended,
         rows,
     };
@@ -430,13 +433,13 @@ pub fn compare_run(args: &Args) -> io::Result<bool> {
                     Verdict::Intended => tally.intended_cases += 1,
                     Verdict::Known(why) => *tally.knowns.entry(why).or_default() += 1,
                     Verdict::Differs(what) => {
-                        let pair = Pair {
+                        let difference = Difference {
                             id: &gv["id"],
                             go: &g,
                             rust: &r,
                             case: case.as_ref(),
                         };
-                        tally.differs(what, &settings, &mut sinks, &pair)?;
+                        tally.differs(what, &settings, &mut sinks, &difference)?;
                     }
                 }
             }
@@ -444,6 +447,6 @@ pub fn compare_run(args: &Args) -> io::Result<bool> {
         }
     }
     tally.unmatched_intended(&settings);
-    tally.print_summary(args);
+    tally.print_summary(&settings);
     Ok(tally.bad == 0)
 }
